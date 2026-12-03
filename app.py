@@ -1,0 +1,221 @@
+import streamlit as st
+import pandas as pd
+import io
+import json
+import time
+import fitz  # PyMuPDF
+from PIL import Image
+from docx import Document
+from google import genai
+from google.genai import types
+
+st.set_page_config(page_title="AI Chấm Bài Tự Luận Trên Giấy", layout="wide")
+
+st.markdown("""
+<style>
+    html, body, [class*="css"], .stMarkdown p, .stTextArea textarea, .stTextInput input {
+        font-size: 18px !important;
+        line-height: 1.5 !important;
+    }
+    [data-testid="stToolbar"], [data-testid="stDecoration"], [data-testid="stStatusWidget"], .stAppDeployButton, button[kind="manageApp"], div[class*="manageApp"] {
+        display: none !important;
+    }
+    footer {visibility: hidden !important;}
+</style>
+""", unsafe_allow_html=True)
+
+def extract_word_text(docx_file):
+    doc = Document(docx_file)
+    lines = []
+    for p in doc.paragraphs:
+        if p.text.strip():
+            lines.append(p.text.strip())
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            row_cells = [c.text.strip().replace("\n", " ") for c in row.cells]
+            if any(row_cells):
+                lines.append(" | ".join(row_cells))
+    return "\n".join(lines)
+
+def pdf_to_images(pdf_bytes):
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    imgs = []
+    for page_num in range(len(doc)):
+        page = doc.load_page(page_num)
+        pix = page.get_pixmap(dpi=150)
+        img = Image.open(io.BytesIO(pix.tobytes("png")))
+        imgs.append((f"Trang_{page_num + 1}.png", img))
+    return imgs
+
+def grade_paper_with_ai(rubric_text, max_score, image_list, student_hint=""):
+    api_key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    if not api_key:
+        return {"HoTen": "Lỗi", "Lop": "", "TongDiem": 0.0, "ChiTietDiem": "", "NhanXet": "Chưa cấu hình GEMINI_API_KEY"}
+
+    client = genai.Client(api_key=api_key)
+    prompt = f"""Bạn là giáo viên chấm thi tự luận chuyên nghiệp. Hãy đọc chữ viết tay trong các hình ảnh bài làm đính kèm và chấm điểm dựa trên Đề bài & Hướng dẫn chấm dưới đây:
+
+=== ĐỀ BÀI & HƯỚNG DẪN CHẤM (TỪ FILE WORD) ===
+{rubric_text}
+=============================================
+
+Yêu cầu chấm thi:
+1. Đọc thông tin Họ và tên, Lớp của học sinh ghi trên giấy thi (nếu không thấy hoặc mờ, dùng tên gợi ý: '{student_hint}').
+2. Đọc kỹ từng câu trả lời viết tay trên giấy, đối chiếu với từng ý trong Hướng dẫn chấm để cho điểm chính xác (chấm lẻ đến 0.25 điểm, tổng điểm tối đa là {max_score}).
+3. Chỉ trả về kết quả dưới dạng JSON chuẩn (không kèm văn bản thừa bên ngoài) theo đúng cấu trúc sau:
+{{
+  "HoTen": "Họ và tên học sinh đọc được trên giấy",
+  "Lop": "Tên lớp đọc được trên giấy",
+  "TongDiem": 7.5,
+  "ChiTietDiem": "Câu 1: 2.0đ; Câu 2: 3.5đ; Câu 3: 2.0đ",
+  "NhanXet": "Nhận xét ngắn gọn ý làm tốt, ý thiếu hoặc lỗi sai cụ thể của học sinh"
+}}"""
+
+    contents_payload = [prompt] + image_list
+    models_pool = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    res = None
+    last_err = None
+
+    for attempt, m_name in enumerate(models_pool):
+        try:
+            res = client.models.generate_content(
+                model=m_name,
+                contents=contents_payload,
+                config=types.GenerateContentConfig(response_mime_type="application/json")
+            )
+            if res and res.text:
+                break
+        except Exception as err:
+            last_err = err
+            time.sleep(2 + attempt)
+
+    if res is None or not res.text:
+        return {"HoTen": student_hint, "Lop": "", "TongDiem": 0.0, "ChiTietDiem": "", "NhanXet": f"Lỗi AI: {last_err}"}
+
+    try:
+        data = json.loads(res.text.strip())
+        return {
+            "HoTen": str(data.get("HoTen", student_hint)),
+            "Lop": str(data.get("Lop", "")),
+            "TongDiem": float(data.get("TongDiem", 0.0)),
+            "ChiTietDiem": str(data.get("ChiTietDiem", "")),
+            "NhanXet": str(data.get("NhanXet", ""))
+        }
+    except Exception as e:
+        return {"HoTen": student_hint, "Lop": "", "TongDiem": 0.0, "ChiTietDiem": "", "NhanXet": f"Lỗi đọc kết quả: {e}"}
+st.title("📝 Hệ Thống Chấm Bài Tự Luận Trên Giấy Bằng AI")
+st.caption("Xây dựng và phát triển bởi Hồ Đức Minh — Đọc chữ viết tay trực tiếp từ ảnh chụp hoặc file Scan PDF")
+
+# Khóa bảo vệ bằng mật khẩu giáo viên
+if "paper_auth" not in st.session_state:
+    st.session_state.paper_auth = False
+
+if not st.session_state.paper_auth:
+    pwd = st.text_input("🔐 Nhập mật khẩu Giáo viên để sử dụng:", type="password")
+    if st.button("🔓 Đăng nhập", type="primary"):
+        real_pwd = str(st.secrets.get("TEACHER_PASSWORD", "admin123")).strip()
+        if pwd.strip() == real_pwd:
+            st.session_state.paper_auth = True
+            st.rerun()
+        else:
+            st.error("❌ Mật khẩu không chính xác!")
+else:
+    col_b1, col_b2 = st.columns(2)
+
+    with col_b1:
+        st.subheader("1️⃣ Nạp Đề Thi & Đáp Án (File Word)")
+        word_files = st.file_uploader(
+            "Tải lên file Đề và file Đáp án/Biểu điểm (.docx):",
+            type=["docx"],
+            accept_multiple_files=True
+        )
+        max_diem = st.number_input("Thang điểm tối đa của bài thi:", 1.0, 100.0, 10.0, 0.5)
+
+        rubric_content = ""
+        if word_files:
+            parts = []
+            for wf in word_files:
+                parts.append(f"--- TÀI LIỆU: {wf.name} ---\n{extract_word_text(wf)}")
+            rubric_content = "\n\n".join(parts)
+            with st.expander("👁️ Xem trước nội dung Đề & Đáp án đã đọc từ Word"):
+                st.text_area("Nội dung chuẩn chấm:", rubric_content, height=200)
+
+    with col_b2:
+        st.subheader("2️⃣ Tải Lên Bài Làm Của Học Sinh")
+        pages_per_stu = st.number_input(
+            "Số trang giấy mỗi học sinh (Dùng khi tải lên 1 file PDF quét cả lớp):",
+            min_value=1, max_value=10, value=1,
+            help="Ví dụ: Quét 1 file PDF 40 trang cho 40 em, mỗi em 1 trang thì chọn 1. Nếu mỗi em 2 mặt giấy (2 trang) thì chọn 2."
+        )
+        scan_files = st.file_uploader(
+            "Chọn các file ảnh chụp (.jpg, .png) hoặc file PDF quét bài làm:",
+            type=["jpg", "jpeg", "png", "pdf"],
+            accept_multiple_files=True
+        )
+
+    st.divider()
+
+    if st.button("🚀 BẮT ĐẦU CHẤM TOÀN BỘ BÀI LÀM", type="primary", use_container_width=True):
+        if not rubric_content.strip():
+            st.error("⚠️ Vui lòng tải lên ít nhất 1 file Word (.docx) chứa Đề bài và Đáp án!")
+        elif not scan_files:
+            st.error("⚠️ Vui lòng tải lên ảnh chụp hoặc file PDF bài làm của học sinh!")
+        else:
+            # Gom nhóm bài làm theo từng học sinh
+            student_batches = []
+            for f in scan_files:
+                fname = f.name
+                if fname.lower().endswith(".pdf"):
+                    pdf_imgs = pdf_to_images(f.read())
+                    for idx in range(0, len(pdf_imgs), int(pages_per_stu)):
+                        chunk = pdf_imgs[idx:idx + int(pages_per_stu)]
+                        imgs_only = [item[1] for item in chunk]
+                        label = f"{fname} (Trang {idx + 1}-{idx + len(chunk)})"
+                        student_batches.append((label, imgs_only))
+                else:
+                    img = Image.open(f)
+                    student_batches.append((fname, [img]))
+
+            st.info(f"Hệ thống nhận diện tổng cộng **{len(student_batches)} bài làm**. Đang tiến hành chấm tự động...")
+            progress_bar = st.progress(0)
+            results_list = []
+
+            for i, (hint_name, imgs_group) in enumerate(student_batches):
+                res_item = grade_paper_with_ai(rubric_content, max_diem, imgs_group, student_hint=hint_name)
+                res_item["FileGoc"] = hint_name
+                results_list.append(res_item)
+                progress_bar.progress((i + 1) / len(student_batches))
+
+            st.session_state["graded_papers_df"] = pd.DataFrame(results_list)
+            st.session_state["graded_images_map"] = {item[0]: item[1] for item in student_batches}
+            st.success(f"🎉 Đã chấm xong toàn bộ {len(results_list)} bài làm!")
+
+    if "graded_papers_df" in st.session_state and not st.session_state["graded_papers_df"].empty:
+        st.subheader("3️⃣ Bảng Điểm & Đối Chiếu Bài Làm")
+        st.caption("Giáo viên có thể nhấp đúp vào ô điểm hoặc nhận xét trong bảng dưới để chỉnh sửa trực tiếp trước khi xuất Excel:")
+
+        cols_order = ["HoTen", "Lop", "TongDiem", "ChiTietDiem", "NhanXet", "FileGoc"]
+        df_show = st.session_state["graded_papers_df"][cols_order]
+        edited_df = st.data_editor(df_show, use_container_width=True, num_rows="dynamic")
+
+        # Xuất file Excel (.xlsx) chuẩn đẹp
+        excel_buf = io.BytesIO()
+        with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
+            edited_df.to_excel(writer, index=False, sheet_name="BangDiemTuLuan")
+
+        st.download_button(
+            label="📥 TẢI BẢNG ĐIỂM EXCEL (.XLSX)",
+            data=excel_buf.getvalue(),
+            file_name="KetQua_ChamTuLuan_AI.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            type="primary"
+        )
+
+        # Xem lại ảnh bài làm gốc để đối chiếu
+        with st.expander("🔍 Xem ảnh bài làm trên giấy để đối chiếu điểm"):
+            sel_file = st.selectbox("Chọn bài làm cần xem:", edited_df["FileGoc"].tolist())
+            imgs_view = st.session_state.get("graded_images_map", {}).get(sel_file, [])
+            if imgs_view:
+                cols_img = st.columns(len(imgs_view))
+                for idx_im, im_obj in enumerate(imgs_view):
+                    cols_img[idx_im].image(im_obj, caption=f"{sel_file} - Ảnh {idx_im + 1}", use_container_width=True)
