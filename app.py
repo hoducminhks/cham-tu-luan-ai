@@ -8,6 +8,50 @@ from PIL import Image
 from docx import Document
 from google import genai
 from google.genai import types
+import os
+import zipfile
+import unicodedata
+from fpdf import FPDF
+
+def create_paper_pdf(row_data):
+    pdf = FPDF()
+    pdf.add_page()
+    font_candidates = [
+        r"C:\Windows\Fonts\arial.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf"
+    ]
+    has_viet = False
+    for fp in font_candidates:
+        if os.path.exists(fp) and os.path.getsize(fp) > 50000:
+            try:
+                pdf.add_font("VietFont", "", fp)
+                pdf.set_font("VietFont", size=12)
+                has_viet = True
+                break
+            except Exception:
+                continue
+
+    def safe_t(s):
+        s = str(s)
+        if has_viet:
+            return s
+        s = s.replace("đ", "d").replace("Đ", "D")
+        return unicodedata.normalize("NFKD", s).encode("ascii", "ignore").decode("ascii")
+
+    if not has_viet:
+        pdf.set_font("helvetica", size=12)
+
+    pdf.cell(0, 10, safe_t("PHIẾU CHẤM BÀI TỰ LUẬN"), new_x="LMARGIN", new_y="NEXT", align="C")
+    pdf.ln(4)
+    pdf.cell(0, 8, safe_t(f"Họ và tên: {row_data.get('HoTen', '')} | Lớp: {row_data.get('Lop', '')}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 8, safe_t(f"Tệp bài làm: {row_data.get('FileGoc', '')}"), new_x="LMARGIN", new_y="NEXT")
+    pdf.cell(0, 10, safe_t(f"TỔNG ĐIỂM: {row_data.get('TongDiem', 0)} ĐIỂM"), new_x="LMARGIN", new_y="NEXT")
+    pdf.ln(3)
+    pdf.multi_cell(0, 7, safe_t(f"Chi tiết điểm từng câu:\n{row_data.get('ChiTietDiem', '')}"))
+    pdf.ln(4)
+    pdf.multi_cell(0, 7, safe_t(f"Nhận xét của giáo viên:\n{row_data.get('NhanXet', '')}"))
+    return bytes(pdf.output())
 
 st.set_page_config(page_title="AI Chấm Bài Tự Luận Trên Giấy", layout="wide")
 
@@ -210,6 +254,38 @@ else:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary"
         )
+        st.divider()
+        st.markdown("#### 📄 Xuất Phiếu Chấm Điểm Ra File PDF")
+        ds_hs_pdf = [f"{idx} - {r['HoTen']} (Lớp: {r['Lop']} - {r['TongDiem']}đ)" for idx, r in edited_df.iterrows()]
+        if ds_hs_pdf:
+            chon_hs = st.selectbox("Chọn học sinh cần xuất phiếu PDF:", ds_hs_pdf)
+            idx_hs = int(list(chon_hs.split(" - ")).pop(0))
+            row_hs = edited_df.loc[idx_hs].to_dict()
+
+            c_pdf1, c_pdf2 = st.columns(2)
+            c_pdf1.download_button(
+                label="📄 Tải phiếu PDF của em này",
+                data=create_paper_pdf(row_hs),
+                file_name=f"PhieuCham_{row_hs.get('Lop', '')}_{row_hs.get('HoTen', '')}.pdf".replace(" ", "_"),
+                mime="application/pdf"
+            )
+
+            if c_pdf2.button(f"📦 Đóng gói tất cả {len(edited_df)} phiếu PDF (.ZIP)"):
+                zip_buf = io.BytesIO()
+                with zipfile.ZipFile(zip_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for stt, (_, r_item) in enumerate(edited_df.iterrows(), 1):
+                        fname_pdf = f"{stt}_{r_item.get('Lop', '')}_{r_item.get('HoTen', '')}.pdf".replace(" ", "_").replace("/", "-")
+                        zf.writestr(fname_pdf, create_paper_pdf(r_item.to_dict()))
+                st.session_state["paper_zip_bytes"] = zip_buf.getvalue()
+
+            if st.session_state.get("paper_zip_bytes"):
+                st.download_button(
+                    label="📥 Tải xuống gói ZIP toàn bộ phiếu PDF",
+                    data=st.session_state["paper_zip_bytes"],
+                    file_name="ToanBo_PhieuCham_TuLuan.zip",
+                    mime="application/zip",
+                    type="primary"
+                )
 
         # Xem lại ảnh bài làm gốc để đối chiếu
         with st.expander("🔍 Xem ảnh bài làm trên giấy để đối chiếu điểm"):
