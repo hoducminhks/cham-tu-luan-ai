@@ -189,26 +189,45 @@ else:
 
     with col_b2:
         st.subheader("2️⃣ Tải Lên Bài Làm Của Học Sinh")
-        pages_per_stu = st.number_input(
-            "Số trang giấy mỗi học sinh (Áp dụng cho cả file PDF và danh sách ảnh chụp):",
-            min_value=1, max_value=10, value=2,
-            help="Ví dụ: Mỗi học sinh làm trên 2 mặt giấy (2 ảnh hoặc 2 trang PDF) thì chọn 2. Hệ thống sẽ tự ghép 2 trang liên tiếp thành 1 bài hoàn chỉnh."
+        if "scan_up_key" not in st.session_state:
+            st.session_state["scan_up_key"] = 0
+
+        che_do_cham = st.radio(
+            "Chọn chế độ chấm bài:",
+            ["Chấm 1 học sinh (Tất cả ảnh/trang tải lên là của 1 em)", "Chấm nhiều học sinh (Chia đều theo số trang)"],
+            key="che_do_cham_radio"
         )
+
+        if "Chấm nhiều học sinh" in che_do_cham:
+            pages_per_stu = st.number_input(
+                "Số trang giấy mỗi học sinh:",
+                min_value=1, max_value=10, value=2,
+                help="Ví dụ: Mỗi học sinh làm 2 trang thì chọn 2. Hệ thống sẽ tự ghép 2 trang liên tiếp thành 1 bài."
+            )
+        else:
+            pages_per_stu = 1
+
         scan_files = st.file_uploader(
-            "Chọn các file ảnh chụp (.jpg, .png) hoặc file PDF quét bài làm:",
+            "Chọn các file ảnh chụp (.jpg, .png) hoặc file PDF bài làm:",
             type=["jpg", "jpeg", "png", "pdf"],
-            accept_multiple_files=True
+            accept_multiple_files=True,
+            key=f"scan_uploader_{st.session_state['scan_up_key']}"
         )
 
     st.divider()
 
-    if st.button("🚀 BẮT ĐẦU CHẤM TOÀN BỘ BÀI LÀM", type="primary", use_container_width=True):
+    col_btn1, col_btn2 = st.columns([3, 1])
+    btn_start = col_btn1.button("🚀 BẮT ĐẦU CHẤM BÀI", type="primary", use_container_width=True)
+    if col_btn2.button("🔄 Tiếp tục chấm bài mới", use_container_width=True):
+        st.session_state["scan_up_key"] += 1
+        st.rerun()
+
+    if btn_start:
         if not rubric_content.strip():
             st.error("⚠️ Vui lòng tải lên ít nhất 1 file Word (.docx) chứa Đề bài và Đáp án!")
         elif not scan_files:
             st.error("⚠️ Vui lòng tải lên ảnh chụp hoặc file PDF bài làm của học sinh!")
         else:
-            # Sắp xếp file theo tên để đảm bảo Trang 1 luôn đứng trước Trang 2
             sorted_files = sorted(scan_files, key=lambda x: x.name)
             all_pages = []
             for f in sorted_files:
@@ -221,41 +240,55 @@ else:
                     img = Image.open(f)
                     all_pages.append((fname, img))
 
-            # Gom nhóm theo đúng số trang mỗi học sinh
-            step = int(pages_per_stu)
             student_batches = []
-            for idx in range(0, len(all_pages), step):
-                chunk = all_pages[idx:idx + step]
-                imgs_only = [item[1] for item in chunk]
-                if len(chunk) == 1:
-                    label = chunk[0][0]
-                else:
-                    label = f"{chunk[0][0]} (+{len(chunk)-1} trang)"
+            if "Chấm 1 học sinh" in che_do_cham:
+                imgs_only = [item[1] for item in all_pages]
+                label = all_pages[0][0] if len(all_pages) == 1 else f"{all_pages[0][0]} (Gồm {len(all_pages)} trang)"
                 student_batches.append((label, imgs_only))
+            else:
+                step = int(pages_per_stu)
+                for idx in range(0, len(all_pages), step):
+                    chunk = all_pages[idx:idx + step]
+                    imgs_only = [item[1] for item in chunk]
+                    label = chunk[0][0] if len(chunk) == 1 else f"{chunk[0][0]} (+{len(chunk)-1} trang)"
+                    student_batches.append((label, imgs_only))
 
-            st.info(f"Hệ thống nhận diện tổng cộng **{len(student_batches)} bài làm**. Đang tiến hành chấm tự động...")
+            st.info(f"Đang tiến hành chấm **{len(student_batches)} bài làm**...")
             progress_bar = st.progress(0)
-            results_list = []
+            new_results = []
 
             for i, (hint_name, imgs_group) in enumerate(student_batches):
                 res_item = grade_paper_with_ai(rubric_content, max_diem, imgs_group, student_hint=hint_name)
-                res_item["FileGoc"] = hint_name
-                results_list.append(res_item)
+                # Đảm bảo tên FileGoc không bị trùng khi chấm nối tiếp nhiều đợt
+                unique_file_tag = f"[Đợt {st.session_state['scan_up_key'] + 1}] {hint_name}"
+                res_item["FileGoc"] = unique_file_tag
+                new_results.append(res_item)
+                st.session_state.setdefault("graded_images_map", {})[unique_file_tag] = imgs_group
                 progress_bar.progress((i + 1) / len(student_batches))
 
-            st.session_state["graded_papers_df"] = pd.DataFrame(results_list)
-            st.session_state["graded_images_map"] = {item[0]: item[1] for item in student_batches}
-            st.success(f"🎉 Đã chấm xong toàn bộ {len(results_list)} bài làm!")
+            df_new = pd.DataFrame(new_results)
+            if "graded_papers_df" in st.session_state and not st.session_state["graded_papers_df"].empty:
+                st.session_state["graded_papers_df"] = pd.concat([st.session_state["graded_papers_df"], df_new], ignore_index=True)
+            else:
+                st.session_state["graded_papers_df"] = df_new
+
+            st.success(f"🎉 Đã chấm xong {len(new_results)} bài làm! Bấm '🔄 Tiếp tục chấm bài mới' nếu muốn nạp thêm bài khác.")
 
     if "graded_papers_df" in st.session_state and not st.session_state["graded_papers_df"].empty:
-        st.subheader("3️⃣ Bảng Điểm & Đối Chiếu Bài Làm")
-        st.caption("Giáo viên có thể nhấp đúp vào ô điểm hoặc nhận xét trong bảng dưới để chỉnh sửa trực tiếp trước khi xuất Excel:")
+        st.divider()
+        c_hd1, c_hd2 = st.columns([4, 1])
+        c_hd1.subheader(f"3️⃣ Bảng Điểm Tổng Hợp ({len(st.session_state['graded_papers_df'])} bài)")
+        if c_hd2.button("🗑️ Xóa bảng điểm"):
+            st.session_state["graded_papers_df"] = pd.DataFrame()
+            st.session_state["graded_images_map"] = {}
+            st.rerun()
+
+        st.caption("Giáo viên có thể nhấp đúp vào ô điểm hoặc nhận xét trong bảng dưới để chỉnh sửa trực tiếp trước khi xuất file:")
 
         cols_order = ["HoTen", "Lop", "TongDiem", "ChiTietDiem", "NhanXet", "FileGoc"]
         df_show = st.session_state["graded_papers_df"][cols_order]
         edited_df = st.data_editor(df_show, use_container_width=True, num_rows="dynamic")
 
-        # Xuất file Excel (.xlsx) chuẩn đẹp
         excel_buf = io.BytesIO()
         with pd.ExcelWriter(excel_buf, engine="openpyxl") as writer:
             edited_df.to_excel(writer, index=False, sheet_name="BangDiemTuLuan")
@@ -267,6 +300,7 @@ else:
             mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             type="primary"
         )
+
         st.divider()
         st.markdown("#### 📄 Xuất Phiếu Chấm Điểm Ra File PDF")
         ds_hs_pdf = [f"{idx} - {r['HoTen']} (Lớp: {r['Lop']} - {r['TongDiem']}đ)" for idx, r in edited_df.iterrows()]
@@ -300,7 +334,6 @@ else:
                     type="primary"
                 )
 
-        # Xem lại ảnh bài làm gốc để đối chiếu
         with st.expander("🔍 Xem ảnh bài làm trên giấy để đối chiếu điểm"):
             sel_file = st.selectbox("Chọn bài làm cần xem:", edited_df["FileGoc"].tolist())
             imgs_view = st.session_state.get("graded_images_map", {}).get(sel_file, [])
