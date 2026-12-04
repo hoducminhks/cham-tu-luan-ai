@@ -104,9 +104,12 @@ def grade_paper_with_ai(rubric_text, max_score, image_list, student_hint=""):
 =============================================
 
 Yêu cầu chấm thi:
-1. Đọc thông tin Họ và tên, Lớp của học sinh ghi trên giấy thi (nếu không thấy hoặc mờ, dùng tên gợi ý: '{student_hint}').
-2. Đọc kỹ từng câu trả lời viết tay trên giấy, đối chiếu với từng ý trong Hướng dẫn chấm để cho điểm chính xác (chấm lẻ đến 0.25 điểm, tổng điểm tối đa là {max_score}).
-3. Chỉ trả về kết quả dưới dạng JSON chuẩn (không kèm văn bản thừa bên ngoài) theo đúng cấu trúc sau:
+Yêu cầu chấm thi:
+1. Bài làm của học sinh gồm {len(image_list)} trang ảnh xếp theo đúng thứ tự từ trang 1 đến trang {len(image_list)}. Bắt buộc đọc kỹ TOÀN BỘ tất cả các trang ảnh từ đầu đến cuối để không bỏ sót câu trả lời ở các trang sau.
+2. Đọc thông tin Họ và tên, Lớp của học sinh ghi ở đầu trang 1 (nếu không thấy hoặc mờ, dùng tên gợi ý: '{student_hint}').
+3. Đối chiếu toàn bộ phần làm bài trên tất cả các trang với từng ý trong Hướng dẫn chấm để cho điểm chính xác (chấm lẻ đến 0.25 điểm, tổng điểm tối đa là {max_score}).
+4. Chỉ trả về kết quả dưới dạng JSON chuẩn (không kèm văn bản thừa bên ngoài) theo đúng cấu trúc sau:
+
 {{
   "HoTen": "Họ và tên học sinh đọc được trên giấy",
   "Lop": "Tên lớp đọc được trên giấy",
@@ -187,9 +190,9 @@ else:
     with col_b2:
         st.subheader("2️⃣ Tải Lên Bài Làm Của Học Sinh")
         pages_per_stu = st.number_input(
-            "Số trang giấy mỗi học sinh (Dùng khi tải lên 1 file PDF quét cả lớp):",
-            min_value=1, max_value=10, value=1,
-            help="Ví dụ: Quét 1 file PDF 40 trang cho 40 em, mỗi em 1 trang thì chọn 1. Nếu mỗi em 2 mặt giấy (2 trang) thì chọn 2."
+            "Số trang giấy mỗi học sinh (Áp dụng cho cả file PDF và danh sách ảnh chụp):",
+            min_value=1, max_value=10, value=2,
+            help="Ví dụ: Mỗi học sinh làm trên 2 mặt giấy (2 ảnh hoặc 2 trang PDF) thì chọn 2. Hệ thống sẽ tự ghép 2 trang liên tiếp thành 1 bài hoàn chỉnh."
         )
         scan_files = st.file_uploader(
             "Chọn các file ảnh chụp (.jpg, .png) hoặc file PDF quét bài làm:",
@@ -205,20 +208,30 @@ else:
         elif not scan_files:
             st.error("⚠️ Vui lòng tải lên ảnh chụp hoặc file PDF bài làm của học sinh!")
         else:
-            # Gom nhóm bài làm theo từng học sinh
-            student_batches = []
-            for f in scan_files:
+            # Sắp xếp file theo tên để đảm bảo Trang 1 luôn đứng trước Trang 2
+            sorted_files = sorted(scan_files, key=lambda x: x.name)
+            all_pages = []
+            for f in sorted_files:
                 fname = f.name
                 if fname.lower().endswith(".pdf"):
                     pdf_imgs = pdf_to_images(f.read())
-                    for idx in range(0, len(pdf_imgs), int(pages_per_stu)):
-                        chunk = pdf_imgs[idx:idx + int(pages_per_stu)]
-                        imgs_only = [item[1] for item in chunk]
-                        label = f"{fname} (Trang {idx + 1}-{idx + len(chunk)})"
-                        student_batches.append((label, imgs_only))
+                    for p_label, p_img in pdf_imgs:
+                        all_pages.append((f"{fname} - {p_label}", p_img))
                 else:
                     img = Image.open(f)
-                    student_batches.append((fname, [img]))
+                    all_pages.append((fname, img))
+
+            # Gom nhóm theo đúng số trang mỗi học sinh
+            step = int(pages_per_stu)
+            student_batches = []
+            for idx in range(0, len(all_pages), step):
+                chunk = all_pages[idx:idx + step]
+                imgs_only = [item[1] for item in chunk]
+                if len(chunk) == 1:
+                    label = chunk[0][0]
+                else:
+                    label = f"{chunk[0][0]} (+{len(chunk)-1} trang)"
+                student_batches.append((label, imgs_only))
 
             st.info(f"Hệ thống nhận diện tổng cộng **{len(student_batches)} bài làm**. Đang tiến hành chấm tự động...")
             progress_bar = st.progress(0)
