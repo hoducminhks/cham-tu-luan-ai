@@ -119,7 +119,7 @@ Yêu cầu chấm thi:
 }}"""
 
     contents_payload = [prompt] + image_list
-    models_pool = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-2.5-flash"]
+    models_pool = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-3.5-flash-lite"]
     res = None
     last_err = None
 
